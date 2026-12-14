@@ -51,7 +51,7 @@ from defmarl.utils.scaling_lowspeed import (
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 DEFAULT_INPUT_DIR = SCRIPT_DIR / "video_csv" / "intersection"
 DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "video" / "intersection"
-DEFAULT_STEM = "0905-1136_epi00"
+DEFAULT_STEM = "0904-1023_epi03"
 DEFAULT_AGENT_CSV = DEFAULT_INPUT_DIR / f"{DEFAULT_STEM}_agent00_states.csv"
 DEFAULT_OBSTACLE0_CSV = DEFAULT_INPUT_DIR / f"{DEFAULT_STEM}_obst00_states.csv"
 DEFAULT_OBSTACLE1_CSV = DEFAULT_INPUT_DIR / f"{DEFAULT_STEM}_obst01_states.csv"
@@ -59,6 +59,14 @@ DEFAULT_GOAL_CSV = DEFAULT_INPUT_DIR / f"{DEFAULT_STEM}_goal00_states.csv"
 DEFAULT_OUTPUT_VIDEO = (
     DEFAULT_OUTPUT_DIR / f"{DEFAULT_STEM}_intersection_with_reference.mp4"
 )
+CSV_SAMPLE_PERIOD_SECONDS = 0.1
+
+# Obstacle geometry is intentionally configured independently. CSV positions
+# are rear-axle centers; each lr shifts that position to the scaling/box center.
+OBSTACLE0_BB_SIZE = np.array([4.0, 2.0], dtype=np.float64)
+OBSTACLE0_LR = 0.9025
+OBSTACLE1_BB_SIZE = np.array([2.625, 1.647], dtype=np.float64)
+OBSTACLE1_LR = 0.9025
 
 STATE_COLUMNS = (
     "x",
@@ -125,8 +133,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--fps",
         type=float,
-        default=30.0,
-        help="Output video frame rate.",
+        default=1.0 / CSV_SAMPLE_PERIOD_SECONDS,
+        help=(
+            "Output frame rate. The default is 10 FPS, so one CSV row "
+            "represents its real 0.1-second duration."
+        ),
     )
     parser.add_argument(
         "--dpi",
@@ -151,7 +162,13 @@ def load_state_csv(path: pathlib.Path) -> Tuple[np.ndarray, np.ndarray]:
     if not path.is_file():
         raise FileNotFoundError(f"State CSV does not exist: {path}")
 
-    table = np.genfromtxt(path, delimiter=",", names=True, dtype=np.float64)
+    table = np.genfromtxt(
+        path,
+        delimiter=",",
+        names=True,
+        dtype=np.float64,
+        encoding="utf-8-sig",
+    )
     if table.size == 0:
         raise ValueError(f"State CSV is empty: {path}")
     table = np.atleast_1d(table)
@@ -170,10 +187,23 @@ def load_state_csv(path: pathlib.Path) -> Tuple[np.ndarray, np.ndarray]:
     if "time_step" not in available_columns:
         raise ValueError(f"{path} is missing column: time_step")
 
-    time_steps = np.asarray(table["time_step"], dtype=np.int64)
+    raw_time_steps = np.asarray(table["time_step"], dtype=np.float64)
     states = np.column_stack(
         [np.asarray(table[column], dtype=np.float64) for column in state_columns]
     )
+    # Spreadsheet exports may leave comma-only rows such as `,,,,,,` after
+    # the actual data. Ignore only rows whose time and all state fields are
+    # empty/NaN; partially populated or explicitly non-finite rows stay errors.
+    fully_empty = np.isnan(raw_time_steps) & np.all(np.isnan(states), axis=1)
+    raw_time_steps = raw_time_steps[~fully_empty]
+    states = states[~fully_empty]
+    if states.shape[0] == 0:
+        raise ValueError(f"State CSV contains no valid data rows: {path}")
+    if not np.all(np.isfinite(raw_time_steps)):
+        raise ValueError(f"State CSV contains an invalid time_step: {path}")
+    if not np.all(raw_time_steps == np.floor(raw_time_steps)):
+        raise ValueError(f"State CSV contains a non-integer time_step: {path}")
+    time_steps = raw_time_steps.astype(np.int64)
     if not np.all(np.isfinite(states)):
         raise ValueError(f"State CSV contains NaN or Inf: {path}")
     heading_norms = np.linalg.norm(states[:, 2:4], axis=1)
@@ -185,21 +215,43 @@ def load_state_csv(path: pathlib.Path) -> Tuple[np.ndarray, np.ndarray]:
     return time_steps, states
 
 
-def validate_timelines(
+def validate_vehicle_timelines(
     agent_times: np.ndarray,
     obstacle0_times: np.ndarray,
     obstacle1_times: np.ndarray,
-    goal_times: np.ndarray,
 ) -> None:
-    """Require exact frame alignment instead of silently truncating data."""
+    """Require ego and obstacle states to describe the same video frames."""
     if not (
         np.array_equal(agent_times, obstacle0_times)
         and np.array_equal(agent_times, obstacle1_times)
-        and np.array_equal(agent_times, goal_times)
     ):
         raise ValueError(
-            "The four CSV files must contain identical time_step sequences."
+            "The agent and two obstacle CSV files must have identical "
+            "time_step sequences. The goal CSV may contain a different "
+            "number of reference points."
         )
+
+
+def match_nearest_goals(
+    agent_states: np.ndarray, goal_states: np.ndarray
+) -> np.ndarray:
+    """Select each ego state's spatially nearest point from the full path."""
+    goal_positions = goal_states[:, :2]
+    nearest_indices = np.fromiter(
+        (
+            int(
+                np.argmin(
+                    np.sum(
+                        np.square(goal_positions - agent_position), axis=1
+                    )
+                )
+            )
+            for agent_position in agent_states[:, :2]
+        ),
+        dtype=np.int64,
+        count=agent_states.shape[0],
+    )
+    return goal_states[nearest_indices]
 
 
 def normalize_heading(state: np.ndarray) -> np.ndarray:
@@ -390,7 +442,10 @@ def compute_statistics(
     evaluated. The two obstacle costs and four corner-region costs are reduced
     with the same hard maxima/minima used by the environment.
     """
-    error = agent_states - goal_states
+    # The goal CSV is a reference-path point cloud, not a row-aligned target
+    # sequence. Match in x-y first, then apply the environment's full-state W.
+    nearest_goals = match_nearest_goals(agent_states, goal_states)
+    error = agent_states - nearest_goals
     reward_weights = np.asarray(
         [2e-5, 2e-5, 0.0, 0.0, 1e-4, 0.0], dtype=np.float64
     )
@@ -408,7 +463,7 @@ def compute_statistics(
     ego_centers = agent_states[:, :2] + float(params["ego_lr"]) * ego_headings
     static_centers = (
         obstacle0_states[:, :2]
-        + float(params["obst_lr"]) * static_headings
+        + OBSTACLE0_LR * static_headings
     )
     relative_longitudinal = np.sum(
         (ego_centers - static_centers) * static_headings, axis=1
@@ -419,22 +474,37 @@ def compute_statistics(
     rewards -= float(params.get("pre_static_penalty", 0.0)) * ego_not_past_static
 
     agents = jnp.asarray(agent_states, dtype=jnp.float32)
-    obstacles = jnp.asarray(
-        np.stack([obstacle0_states, obstacle1_states], axis=1),
-        dtype=jnp.float32,
-    )
+    obstacle0 = jnp.asarray(obstacle0_states, dtype=jnp.float32)
+    obstacle1 = jnp.asarray(obstacle1_states, dtype=jnp.float32)
     ego_bb = jnp.asarray(params["ego_bb_size"], dtype=jnp.float32)
-    obst_bb = jnp.asarray(params["obst_bb_size"], dtype=jnp.float32)
     ego_lr = jnp.asarray(params["ego_lr"], dtype=jnp.float32)
-    obst_lr = jnp.asarray(params["obst_lr"], dtype=jnp.float32)
+    obstacle0_bb = jnp.asarray(OBSTACLE0_BB_SIZE, dtype=jnp.float32)
+    obstacle1_bb = jnp.asarray(OBSTACLE1_BB_SIZE, dtype=jnp.float32)
+    obstacle0_lr = jnp.asarray(OBSTACLE0_LR, dtype=jnp.float32)
+    obstacle1_lr = jnp.asarray(OBSTACLE1_LR, dtype=jnp.float32)
 
-    def obstacle_alphas(agent, frame_obstacles):
-        return jax.vmap(
-            scaling_calc_parameterized,
-            in_axes=(None, 0, None, None, None, None),
-        )(agent, frame_obstacles, ego_bb, ego_lr, obst_bb, obst_lr)
+    def obstacle_alphas(agent, frame_obstacle0, frame_obstacle1):
+        alpha0 = scaling_calc_parameterized(
+            agent,
+            frame_obstacle0,
+            ego_bb,
+            ego_lr,
+            obstacle0_bb,
+            obstacle0_lr,
+        )
+        alpha1 = scaling_calc_parameterized(
+            agent,
+            frame_obstacle1,
+            ego_bb,
+            ego_lr,
+            obstacle1_bb,
+            obstacle1_lr,
+        )
+        return jnp.stack([alpha0, alpha1])
 
-    obstacle_alpha = jax.vmap(obstacle_alphas)(agents, obstacles)
+    obstacle_alpha = jax.vmap(obstacle_alphas)(
+        agents, obstacle0, obstacle1
+    )
     obstacle_alpha = jnp.nan_to_num(
         obstacle_alpha, nan=0.0, posinf=1e6, neginf=0.0
     )
@@ -541,9 +611,9 @@ def render_video(args: argparse.Namespace) -> None:
     agent_times, agent_states = load_state_csv(args.agent_csv)
     obstacle0_times, obstacle0_states = load_state_csv(args.obstacle0_csv)
     obstacle1_times, obstacle1_states = load_state_csv(args.obstacle1_csv)
-    goal_times, goal_states = load_state_csv(args.goal_csv)
-    validate_timelines(
-        agent_times, obstacle0_times, obstacle1_times, goal_times
+    _goal_times, goal_states = load_state_csv(args.goal_csv)
+    validate_vehicle_timelines(
+        agent_times, obstacle0_times, obstacle1_times
     )
 
     if args.fps <= 0.0:
@@ -555,11 +625,7 @@ def render_video(args: argparse.Namespace) -> None:
         MVEIntersection_LowSpeed_ISSf_CBF_Dynamic_WestEnter_NewScaling_Preview.PARAMS
     )
     ego_bounding_box = np.asarray(params["ego_bb_size"], dtype=np.float64)
-    obstacle_bounding_box = np.asarray(
-        params["obst_bb_size"], dtype=np.float64
-    )
     ego_rear_offset = float(params["ego_lr"])
-    obstacle_rear_offset = float(params["obst_lr"])
     turn_half = float(params["intersection_radius"])
     main_half = float(params["main_road_half_width"])
     auxiliary_half = float(params["auxiliary_road_half_width"])
@@ -602,16 +668,16 @@ def render_video(args: argparse.Namespace) -> None:
     obstacle0_artists = add_vehicle(
         axis,
         obstacle0_states[0],
-        obstacle_bounding_box,
-        obstacle_rear_offset,
+        OBSTACLE0_BB_SIZE,
+        OBSTACLE0_LR,
         "#8a0000",
         5,
     )
     obstacle1_artists = add_vehicle(
         axis,
         obstacle1_states[0],
-        obstacle_bounding_box,
-        obstacle_rear_offset,
+        OBSTACLE1_BB_SIZE,
+        OBSTACLE1_LR,
         "#8a0000",
         5,
     )
@@ -626,14 +692,14 @@ def render_video(args: argparse.Namespace) -> None:
         update_vehicle(
             *obstacle0_artists,
             obstacle0_states[frame],
-            obstacle_bounding_box,
-            obstacle_rear_offset,
+            OBSTACLE0_BB_SIZE,
+            OBSTACLE0_LR,
         )
         update_vehicle(
             *obstacle1_artists,
             obstacle1_states[frame],
-            obstacle_bounding_box,
-            obstacle_rear_offset,
+            OBSTACLE1_BB_SIZE,
+            OBSTACLE1_LR,
         )
         return (
             *ego_artists,

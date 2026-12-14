@@ -50,7 +50,7 @@ class MVEIntersection_LowSpeed_ISSf_CBF_Dynamic_WestEnter_NewScaling_Preview(
             "v_min": 5.0 / 3.6,
             "v_max": 30.0 / 3.6,
             "issf_safe_barrier_kappa": 0.4,
-            "deterministic_scene_train_probability": 0.05,
+            "deterministic_scene_train_probability": 0.01,
         }
     )
 
