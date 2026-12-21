@@ -23,3 +23,6 @@ UFTSTC_intersection/csv/
 
 #video rendering related
 scripts/video*/
+
+# 创新点3论文
+*.pdf

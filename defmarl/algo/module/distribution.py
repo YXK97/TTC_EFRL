@@ -1,10 +1,14 @@
 import tensorflow_probability.substrates.jax as tfp
 import jax.numpy as jnp
 import numpy as np
-import jax.random as jr
 
 tfd = tfp.distributions
 tfb = tfp.bijectors
+
+# Convert the exp(-x**2) Hermite rule to a standard-normal expectation.
+_nodes, _weights = np.polynomial.hermite.hermgauss(32)
+_NORMAL_NODES = np.sqrt(2.) * _nodes
+_NORMAL_WEIGHTS = _weights / np.sqrt(np.pi)
 
 
 class TanhTransformedDistribution(tfd.TransformedDistribution):
@@ -35,12 +39,18 @@ class TanhTransformedDistribution(tfd.TransformedDistribution):
         )
 
     def entropy(self, name='entropy', **kwargs):
-        # We return an estimation using a single sample of the log_det_jacobian.
-        # We can still do some backpropagation with this estimate.
-        seed = np.random.randint(0, 102400)
-        return self.distribution.entropy() + self.bijector.forward_log_det_jacobian(
-            self.distribution.sample(seed=jr.PRNGKey(seed)), event_ndims=0
-        )
+        """Differentiable marginal entropy for a tanh-transformed Normal.
+
+        Integrate over the last (quadrature) axis only. Independent sums the
+        action dimensions afterwards. TFP uses a stable log-Jacobian even
+        when the floating-point tanh has already rounded to +/-1.
+        """
+        normal = self.distribution
+        nodes = jnp.asarray(_NORMAL_NODES, normal.dtype)
+        weights = jnp.asarray(_NORMAL_WEIGHTS, normal.dtype)
+        x = normal.loc[..., None] + normal.scale[..., None] * nodes
+        correction = self.bijector.forward_log_det_jacobian(x, event_ndims=0)
+        return normal.entropy() + jnp.sum(correction * weights, axis=-1)
 
     def _mode(self) -> jnp.ndarray:
         return self.bijector.forward(self.distribution.mode())

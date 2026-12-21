@@ -23,7 +23,6 @@ def train(args):
     from defmarl.trainer.utils import is_connected
 
     n_gpu = jax.local_device_count()
-    print(f"> Running train.py {args}")
     print(f"> Using {n_gpu} devices")
 
     # set up environment variables and seed
@@ -59,19 +58,31 @@ def train(args):
         comm_radius=args.comm_radius
     )
 
-     # load config
+    # Load before constructing the policy so resumed environments use the
+    # same road geometry as their checkpoint from the first JIT trace.
+    checkpoint = None
     from_iter = 0 # 预定义已训练步数
     remaining_iters = args.iters - from_iter
     model_path = None
     if args.path is not None:
         # 加载iter
         path = args.path
+        with open(os.path.join(path, "config.yaml"), "r") as f:
+            checkpoint = yaml.load(f, Loader=yaml.UnsafeLoader)
         model_path = os.path.join(path, "models")
         if args.from_iter is None:
             models = os.listdir(model_path)
             from_iter = max([int(model) for model in models if model.isdigit()])
         else:
             from_iter = args.from_iter
+
+    if hasattr(env, "configure_corners"):
+        args.corner_segments = env.configure_corners(args.corner_segments, checkpoint)
+        env_test.configure_corners(args.corner_segments)
+        print(f"> {args.env} train/eval: {args.corner_segments} segments per corner")
+    elif args.corner_segments is not None:
+        raise ValueError("--corner-segments is only supported for AHEOM intersection environments")
+    print(f"> Running train.py {args}")
 
     # create algorithm
     algo = make_algo(
@@ -159,20 +170,18 @@ def train(args):
         run_name = run_name + "_" + args.name
 
     # wandb init
-    if args.path is not None:
-        with open(os.path.join(args.path, "config.yaml"), "r") as f:
-            config = yaml.load(f, Loader=yaml.UnsafeLoader) # 这里面应当含有wandb的run_id
-            run_id = config.wandb_run_id
-            config = {**vars(config), **vars(args)}
-            wandb.init(
-                project=args.project_name,
-                name=run_name,
-                dir=os.path.join(args.path, "wandb", "latest-run"),
-                id=run_id,
-                resume_from=from_iter,
-                allow_val_change=True,
-                config=config,
-            )
+    if checkpoint is not None:
+        run_id = checkpoint.wandb_run_id
+        config = {**vars(checkpoint), **vars(args)}
+        wandb.init(
+            project=args.project_name,
+            name=run_name,
+            dir=os.path.join(args.path, "wandb", "latest-run"),
+            id=run_id,
+            resume_from=from_iter,
+            allow_val_change=True,
+            config=config,
+        )
     else:
         config = {**vars(args), **(algo.config)}
         wandb.init(
@@ -220,6 +229,8 @@ def main():
 
     # required arguments
     parser.add_argument("--env", type=str, required=True)
+    parser.add_argument("--corner-segments", type=int, choices=(1, 8),
+                        help="AHEOM intersections only. Defaults to 8 for new runs or the checkpoint geometry.")
     parser.add_argument("--algo", type=str, required=True)
     parser.add_argument("-n", "--num-agents", type=int, required=True)
     parser.add_argument("--obs", type=int, required=True)

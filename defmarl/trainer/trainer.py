@@ -167,8 +167,11 @@ class Trainer:
             unsafe_frac = jax.lax.pmean((bTah_cost.max(axis=-1).max(axis=-2) >= 1e-6).mean(), axis_name='n_gpu')
             unsafe_frac_real = jax.lax.pmean((bTah_cost_real.max(axis=-1).max(axis=-2) >= 1e-6).mean(), axis_name='n_gpu')
             opt_z0 = jax.lax.pmean(eval_rollouts.zs[0,0,0,0], axis_name='n_gpu')  # TODO：zs的维度是多少？
+            diagnostics = {}
+            if hasattr(self.env_test, "eval_metrics"):
+                diagnostics = jax.lax.pmean(self.env_test.eval_metrics(eval_rollouts), axis_name='n_gpu')
             return reward_min, reward_max, reward_mean, reward_final, cost_max, cost_mean, \
-                unsafe_frac, unsafe_frac_real,opt_z0
+                unsafe_frac, unsafe_frac_real, opt_z0, diagnostics
 
         @ft.partial(jax.pmap, in_axes=(None, 0), axis_name='n_gpu')
         def zmax_rollout_and_eval(params: dict, eval_keys: PRNGKey):
@@ -210,7 +213,8 @@ class Trainer:
                 if iter % self.full_eval_interval == 0:
                     # full test with optimal z
                     reward_min, reward_max, reward_mean, reward_final, cost_max, cost_mean, unsafe_frac, \
-                        unsafe_frac_real, opt_z0 = opt_rollout_and_eval(current_params, G_eval_opt_keys)
+                        unsafe_frac_real, opt_z0, diagnostics = opt_rollout_and_eval(current_params, G_eval_opt_keys)
+                    eval_info.update({name: float(value[0]) for name, value in diagnostics.items()})
                     eval_info.update({
                         "eval/reward": float(reward_mean[0]),
                         "eval/reward_final": float(reward_final[0]),
@@ -226,6 +230,10 @@ class Trainer:
                                     f'cost_max: {float(cost_max[0]):8.4f}, unsafe_frac: {float(unsafe_frac[0]):6.2f}, '
                                     f'unsafe_frac_real: {float(unsafe_frac_real[0]):6.2f}')
 
+                    if "eval/stop_frac" in eval_info:
+                        eval_verbose += (f', stop: {eval_info["eval/stop_frac"]:.1%}, '
+                                         f'distance: {eval_info["eval/travel_distance"]:.1f} m, '
+                                         f'steer_sat: {eval_info["eval/steer_saturation"]:.1%}')
                     tqdm.write(eval_verbose)
 
                 # partial test with zmin and zmax

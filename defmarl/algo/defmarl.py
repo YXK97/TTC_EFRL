@@ -27,6 +27,13 @@ from ..algo.module.policy import PPOPolicy
 from ..nn.utils import get_default_tx
 
 
+def _set_learning_rate(state: TrainState, lr: Array) -> TrainState:
+    """Set the injected scalar without resetting Adam moments or step counts."""
+    opt = state.opt_state
+    hyperparams = dict(opt.hyperparams, learning_rate=jnp.asarray(lr, opt.hyperparams['learning_rate'].dtype))
+    return state.replace(opt_state=opt._replace(hyperparams=hyperparams))
+
+
 class DefMARL(Algorithm):
     def __init__(
             self,
@@ -151,9 +158,11 @@ class DefMARL(Algorithm):
             self.coef_ent_decay_ratio, self.coef_ent_warmup_iters, self.coef_ent_trans_iters)
         self.clip_eps_sched = val_to_optax_schedule(self.clip_eps_val, self.clip_eps_decay, self.clip_eps_init,
             self.clip_eps_decay_ratio, self.clip_eps_warmup_iters, self.clip_eps_trans_iters)
-        self.policy_tx = get_default_tx(self.lr_actor_sched)
-        self.critic_tx = get_default_tx(self.lr_critic_sched)
-        self.Vh_tx = get_default_tx(self.lr_critic_sched)
+        # Optax advances callable schedules on every minibatch. Inject scalars
+        # instead and set them once per outer iteration in pmap_update.
+        self.policy_tx = get_default_tx(float(self.lr_actor))
+        self.critic_tx = get_default_tx(float(self.lr_critic))
+        self.Vh_tx = get_default_tx(float(self.lr_critic))
 
         # set nominal graph for initialization of the neural networks
         nominal_graph = GraphsTuple(
@@ -459,6 +468,7 @@ class DefMARL(Algorithm):
             self.Vh_train_state,
             self.policy_train_state,
             rollouts,
+            jnp.int32(iter_index),
         )
         critic_train_state_single = jtu.tree_map(lambda x: x[0], critic_train_state)
         Vh_train_state_single = jtu.tree_map(lambda x: x[0], Vh_train_state)
@@ -471,21 +481,25 @@ class DefMARL(Algorithm):
         if self.use_prev_init:
             self.memory = rollout_single
 
-        update_info_single.update({'hyper/lr_actor': self.lr_actor,
-                                   'hyper/lr_critic': self.lr_critic,
-                                   'hyper/coef_ent': self.coef_ent,
-                                   'hyper/clip_eps': self.clip_eps})
         self.iter_index += 1
 
         return update_info_single
 
-    @ft.partial(jax.pmap, in_axes=(None, None, None, None, 0), axis_name='n_gpu', static_broadcasted_argnums=(0,))
+    @ft.partial(jax.pmap, in_axes=(None, None, None, None, 0, None), axis_name='n_gpu', static_broadcasted_argnums=(0,))
     def pmap_update(self,
                     critic_train_state: TrainState,
                     Vh_train_state: TrainState,
                     policy_train_state: TrainState,
-                    rollout: Rollout):
+                    rollout: Rollout,
+                    iteration: Array):
         assert rollout.dones.shape[0] * rollout.dones.shape[1] >= self.batch_size
+        # self is static in pmap. All four schedules must read a dynamic index.
+        lr_critic = self.lr_critic_sched(iteration)
+        critic_train_state = _set_learning_rate(critic_train_state, lr_critic)
+        Vh_train_state = _set_learning_rate(Vh_train_state, lr_critic)
+        policy_train_state = _set_learning_rate(policy_train_state, self.lr_actor_sched(iteration))
+        coef_ent = self.coef_ent_sched(iteration)
+        clip_eps = self.clip_eps_sched(iteration)
         for i_epoch in range(self.epoch_ppo):
             idx = np.arange(rollout.dones.shape[0])
             np.random.shuffle(idx)
@@ -501,8 +515,16 @@ class DefMARL(Algorithm):
                 policy_train_state,
                 rollout,
                 batch_idx,
-                rnn_chunk_ids
+                rnn_chunk_ids,
+                coef_ent,
+                clip_eps,
             )
+        update_info.update({
+            'hyper/lr_actor': policy_train_state.opt_state.hyperparams['learning_rate'],
+            'hyper/lr_critic': critic_train_state.opt_state.hyperparams['learning_rate'],
+            'hyper/coef_ent': coef_ent,
+            'hyper/clip_eps': clip_eps,
+        })
         return critic_train_state, Vh_train_state, policy_train_state, update_info
 
     def scan_value(
@@ -537,7 +559,9 @@ class DefMARL(Algorithm):
             policy_train_state: TrainState,
             rollout: Rollout,
             batch_idx: Array,
-            rnn_chunk_ids: Array
+            rnn_chunk_ids: Array,
+            coef_ent: Array,
+            clip_eps: Array,
     ) -> Tuple[TrainState, TrainState, TrainState, dict]:
         # rollout: (n_env, T, n_agent, ...)
         b, T, a, _ = rollout.zs.shape
@@ -593,7 +617,8 @@ class DefMARL(Algorithm):
                 critic, Vh, rollout_batch, bT_Ql[idx], bTah_Qh[idx],
                 rnn_states_Vl[idx], rnn_states_Vh[idx], rnn_chunk_ids
             )
-            policy, policy_info = self.update_policy(policy, rollout_batch, bTa_A[idx], rnn_chunk_ids)
+            policy, policy_info = self.update_policy(
+                policy, rollout_batch, bTa_A[idx], rnn_chunk_ids, coef_ent, clip_eps)
             value_info.update(policy_info)
             return (critic, Vh, policy), value_info
 
@@ -655,7 +680,9 @@ class DefMARL(Algorithm):
             policy_train_state: TrainState,
             rollout: Rollout,
             bTa_A: Array,
-            rnn_chunk_ids: Array
+            rnn_chunk_ids: Array,
+            coef_ent: Array,
+            clip_eps: Array,
     ):
 
         # divide the rollout into chunks (n_env, n_chunks, T, ...)
@@ -674,12 +701,11 @@ class DefMARL(Algorithm):
             ))(bcT_rollout, rnn_state_inits, action_keys)
             bcTa_ratio = jnp.exp(bcTa_log_pis - bcT_rollout.log_pis)
             loss_policy1 = bcTa_ratio * bcTa_A
-            loss_policy2 = jnp.clip(bcTa_ratio, 1 - self.clip_eps, 1 + self.clip_eps) * bcTa_A
+            loss_policy2 = jnp.clip(bcTa_ratio, 1 - clip_eps, 1 + clip_eps) * bcTa_A
             clip_frac = jnp.mean(loss_policy2 > loss_policy1)
             loss_policy = jax.lax.pmean(jnp.maximum(loss_policy1, loss_policy2).mean(), axis_name='n_gpu')
             mean_entropy = jax.lax.pmean(bcTa_entropy.mean(), axis_name='n_gpu')
-            # mean_entropy = jnp.clip(jax.lax.pmean(bcTa_entropy.mean(), axis_name='n_gpu'), -10, 10)
-            policy_loss = loss_policy - self.coef_ent * mean_entropy
+            policy_loss = loss_policy - coef_ent * mean_entropy
             total_variation_dist = jax.lax.pmean(0.5 * jnp.mean(jnp.abs(bcTa_ratio - 1.0)), axis_name='n_gpu')
             info = {
                 'policy/loss': loss_policy,

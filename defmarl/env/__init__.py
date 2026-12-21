@@ -46,7 +46,12 @@ from defmarl.env.mve_intersection_lowspeed_ISSf_CBF_dynamic_WestEnter_new_scalin
     MVEIntersection_LowSpeed_ISSf_CBF_Dynamic_WestEnter_NewScaling_Preview_RelativeMotion,
 )
 
+from .aheom_cross import AHEOMCross
+from .aheom_traffic import AHEOMTraffic
+
 ENV = {
+    "AHEOMCross": AHEOMCross,
+    "AHEOMTraffic": AHEOMTraffic,
     'MVELaneChange': MVELaneChangeAndOverTake,
     'MVENormedGraph': MVENormedGraph,
     'MVENormedGraph_CBF': MVENormedGraph_CBF,
