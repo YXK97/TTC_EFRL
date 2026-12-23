@@ -1,6 +1,6 @@
 # AHEOMTraffic　第三阶段
 
-本轮双卡实验见 [真实重叠保护对照和后续 V2 方案](traffic_v2.md)。本页以下参数对应原环境。
+当前进度、E/F/G 启动方式和后续调参顺序见 [AHEOMTraffic 实验计划](traffic_v2.md)。本页以下参数对应原环境。
 
 新环境在 [aheom_traffic.py](../env/aheom_traffic.py)，场景和交通参与者运动在 [traffic_scenes.py](../env/traffic_scenes.py)。下方另有原环境 [AHEOMCross](#aheomcross) 的说明。
 
