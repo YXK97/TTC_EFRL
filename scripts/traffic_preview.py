@@ -16,9 +16,14 @@ def observer(env, graph, z, tick):
     lead = jnp.min(jnp.where(ahead, jnp.maximum(0., dx-7.)*.8, jnp.inf))
     cruise = st.goal[0, 4]
     target = jnp.minimum(lead, cruise)
-    stop = jnp.sqrt(4.*jnp.maximum(dx[0]-6., 0.))
-    target = jnp.where((st.scene_id == sc.CROSSING) & (obs[0, 1] < .25),
-                       jnp.minimum(stop, cruise), target)
+    # On the exit arm the crossing is along x, not y.
+    on_exit = jnp.abs(obs[0, 1]) > sc.TURN_HALF
+    direction = jnp.where(st.route == sc.MANEUVER_LEFT, 1., -1.)
+    distance = jnp.where(on_exit, (obs[0, 1]-ego[1])*direction, dx[0])
+    uncleared = jnp.where(on_exit, direction*obs[0, 0] > -.25, obs[0, 1] < .25)
+    crossing_stop = jnp.sqrt(4.*jnp.maximum(distance-6., 0.))
+    target = jnp.where((st.scene_id == sc.CROSSING) & uncleared,
+                       jnp.minimum(crossing_stop, cruise), target)
     target = jnp.where(st.scene_id == sc.LEFT, jnp.where(t < 5., .56*cruise, cruise), target)
     braking = (st.scene_id == sc.NORMAL) & (t > 1.5) & (t < 5.5)
     target = jnp.where(braking, 0., target)

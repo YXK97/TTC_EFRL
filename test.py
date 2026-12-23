@@ -38,11 +38,12 @@ def test(args):
     np.random.seed(args.seed)
 
     if args.traffic_preview:
-        if (args.env not in (None, "AHEOMTraffic") or args.stochastic or args.z is not None
+        if (args.env not in (None, "AHEOMTraffic", "AHEOMTrafficV2") or args.stochastic or args.z is not None
                 or args.from_iter is not None or args.log or args.deterministic_scene):
             raise ValueError("--traffic-preview is only for random scripted AHEOMTraffic inspections")
-        config = argparse.Namespace(env="AHEOMTraffic", num_agents=1, obs=8, comm_radius=60.,
-                                    corner_segments=8, area_size=None, reward_min=-50., reward_max=.5)
+        config = argparse.Namespace(env=args.env or "AHEOMTraffic", num_agents=1, obs=8, comm_radius=60.,
+                                    corner_segments=8, area_size=None,
+                                    reward_min=-30. if args.env == "AHEOMTrafficV2" else -50., reward_max=.5)
         stamp_str += "_scripted"
     else:
         with open(os.path.join(args.path, "config.yaml"), "r") as f:
@@ -65,6 +66,9 @@ def test(args):
     )
     if args.scene_mode is not None:
         env.params["scene_mode"] = args.scene_mode
+    if hasattr(env, "configure_traffic"):
+        reward, guard = env.configure_traffic(checkpoint=config)
+        print(f"> Traffic evaluation: reward={reward}, overlap_guard={guard}")
     if hasattr(env, "configure_corners"):
         args.corner_segments = env.configure_corners(args.corner_segments, config)
         print(f"> {type(env).__name__} evaluation: {args.corner_segments} segments per corner")

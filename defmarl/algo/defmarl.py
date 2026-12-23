@@ -89,6 +89,7 @@ class DefMARL(Algorithm):
             use_lstm: bool = False,
             use_prev_init: bool = False,
             iter_index: int = 0,
+            rnn_chunk_carry: bool = False,
             **kwargs
     ):
         super(DefMARL, self).__init__(
@@ -143,6 +144,7 @@ class DefMARL(Algorithm):
         self.use_rnn = use_rnn
         self.rnn_layers = rnn_layers
         self.rnn_step = rnn_step
+        self.rnn_chunk_carry = rnn_chunk_carry
         self.use_lstm = use_lstm
         self.z_min = -env.reward_max
         self.z_max = -env.reward_min
@@ -387,6 +389,7 @@ class DefMARL(Algorithm):
             'use_rnn': self.use_rnn,
             'rnn_layers': self.rnn_layers,
             'rnn_step': self.rnn_step,
+            'rnn_chunk_carry': self.rnn_chunk_carry,
             'use_lstm': self.use_lstm,
             'z_min': self.z_min,
             'z_max': self.z_max,
@@ -675,6 +678,12 @@ class DefMARL(Algorithm):
 
         return Ta_log_pis, Ta_entropies, rnn_states, final_rnn_state
 
+    def _chunk_initial_states(self, states, chunk_ids):
+        # A truncated sequence starts with the pre-action carry that generated
+        # that timestep. Keep zero initialization available for old experiments.
+        starts = states[:, chunk_ids[:, 0]]
+        return lax.stop_gradient(starts) if self.rnn_chunk_carry else jnp.zeros_like(starts)
+
     def update_policy(
             self,
             policy_train_state: TrainState,
@@ -687,7 +696,7 @@ class DefMARL(Algorithm):
 
         # divide the rollout into chunks (n_env, n_chunks, T, ...)
         bcT_rollout = jtu.tree_map(lambda x: x[:, rnn_chunk_ids], rollout)
-        rnn_state_inits = jnp.zeros_like(rollout.rnn_states[:, rnn_chunk_ids[:, 0]])
+        rnn_state_inits = self._chunk_initial_states(rollout.rnn_states, rnn_chunk_ids)
         bcTa_A = bTa_A[:, rnn_chunk_ids]
 
         action_key = jr.fold_in(self.key, policy_train_state.step)
@@ -746,8 +755,8 @@ class DefMARL(Algorithm):
             rnn_chunk_ids: Array
     ) -> Tuple[TrainState, TrainState, dict]:
         bcT_rollout = jtu.tree_map(lambda x: x[:, rnn_chunk_ids], rollout)  # (n_env, n_chunk, T, ...)
-        Vl_rnn_state_inits = jnp.zeros_like(rnn_states_Vl[:, rnn_chunk_ids[:, 0]])  # (n_env, n_chunk, ...)
-        Vh_rnn_state_inits = jnp.zeros_like(rnn_states_Vh[:, rnn_chunk_ids[:, 0]])
+        Vl_rnn_state_inits = self._chunk_initial_states(rnn_states_Vl, rnn_chunk_ids)
+        Vh_rnn_state_inits = self._chunk_initial_states(rnn_states_Vh, rnn_chunk_ids)
         bcT_Ql = bT_Ql[:, rnn_chunk_ids]
         bcTah_Qh = bTah_Qh[:, rnn_chunk_ids]
 

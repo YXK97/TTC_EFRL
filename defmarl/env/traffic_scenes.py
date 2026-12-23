@@ -106,7 +106,7 @@ def _entry_y(kind):
     return jnp.where(kind == CYCLE, -3.1, -2.52)
 
 
-def generate(key, routes, cap, ego_lr, scene_index=None):
+def generate(key, routes, cap, ego_lr, scene_index=None, *, turn_crossings=False):
     """One primary encounter and one traffic stream. All shapes are static."""
     fixed = scene_index is not None
     keys = jr.split(key, 5)
@@ -125,6 +125,14 @@ def generate(key, routes, cap, ego_lr, scene_index=None):
         ordinary = jr.randint(keys[3], (), jnp.where(count > 1, MANEUVER_RIGHT, MANEUVER_LEFT),
                               MANEUVER_STRAIGHT+1)
         route = jnp.where(scene == NORMAL, ordinary, route)
+
+    # Five equally likely S2 encounters. Folded keys preserve all other
+    # encounters and the original deterministic demos for a given seed.
+    if turn_crossings and not fixed:
+        variant = jr.randint(jr.fold_in(key, 79), (), 0, 5)
+        turn = jnp.where(variant % 2 == 1, MANEUVER_LEFT, MANEUVER_RIGHT)
+        route = jnp.where((scene == CROSSING) & (variant > 0), turn, route)
+        after_turn = (scene == CROSSING) & (variant >= 3)
 
     # The reference starts at the west boundary. The ego state uses rear-axle xy.
     x0, v0 = -46. + 4*u[0], 4. + 2*u[1]
@@ -154,7 +162,17 @@ def generate(key, routes, cap, ego_lr, scene_index=None):
     cross_x = -25. + 2*u[5]
     cross_v = jnp.where(primary == WALKER, 1.1 + .6*u[6], 2.8 + 1.2*u[6])
     start_y = -5.
-    delay = jnp.maximum(0., (cross_x-x0-ego_lr)/v0 + offset - (-LANE_Y-start_y)/cross_v)
+    arrival = (cross_x-x0-ego_lr)/v0
+    to_lane = -LANE_Y-start_y
+    if turn_crossings and not fixed:
+        # Cross from the ego's right verge to its left on the outgoing
+        # north/south arm. Use the same reference stationing as the ego.
+        sign = jnp.where(route == MANEUVER_LEFT, 1., -1.)
+        station = jnp.argmin(jnp.abs(routes[route, :, 1] + sign*cross_x))
+        exit_time = (POINT_INTERVAL*station - (x0+ROAD_HALF) - ego_lr) / v0
+        arrival = jnp.where(after_turn, exit_time, arrival)
+        to_lane = jnp.where(after_turn, 5. - AUX_LANE_WIDTH/2, to_lane)
+    delay = jnp.maximum(0., arrival + offset - to_lane/cross_v)
     cleared = delay + 10./cross_v + 1.
     if not fixed:
         # A cyclist starting from rest spends up to another second accelerating.
@@ -177,6 +195,9 @@ def generate(key, routes, cap, ego_lr, scene_index=None):
 
     lead = jnp.array([x0+15., -LANE_Y, 1., 0., .85*v0, 0.])
     cross = jnp.array([cross_x, start_y, 0., 1., jnp.where(delay > 0., 0., cross_v), 0.])
+    if turn_crossings and not fixed:
+        exit_pose = jnp.array([5.*sign, -sign*cross_x, -sign, 0.])
+        cross = cross.at[:4].set(jnp.where(after_turn, exit_pose, cross[:4]))
     flow, progress = jnp.int32(-1), zeros
     if fixed:
         entry = jnp.array([x0+9., -3.1, jnp.cos(.10), jnp.sin(.10), 2.+u[6], 0.])
@@ -239,7 +260,10 @@ def advance(state, dt, sizes, ego_size, ego_lr):
     ds = jnp.minimum(.5*(obs[:, 4]+speed)*dt, state.remaining)
     remaining = jnp.maximum(0., state.remaining-ds)
     xy = obs[:, :2]+ds[:, None]*heading
-    updated = obs.at[:, :2].set(xy).at[:, 4].set(jnp.where(remaining > 0., speed, 0.))
+    # Rounding at the crossing endpoint can make snapping to zero exceed
+    # the brake limit. Only carry the residual required by that limit.
+    reported = jnp.where(remaining > 0., speed, jnp.maximum(obs[:, 4]-rules.BRAKE*dt, 0.))
+    updated = obs.at[:, :2].set(xy).at[:, 4].set(reported)
     turning = (state.flow >= 0) & (state.flow < 3)
     progress = state.progress + ds
     updated = jnp.where(turning, junction_pose(state.flow, progress, speed), updated)

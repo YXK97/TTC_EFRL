@@ -82,6 +82,14 @@ def train(args):
         print(f"> {args.env} train/eval: {args.corner_segments} segments per corner")
     elif args.corner_segments is not None:
         raise ValueError("--corner-segments is only supported for AHEOM intersection environments")
+    if hasattr(env, "configure_traffic"):
+        args.traffic_reward, args.overlap_guard = env.configure_traffic(
+            args.traffic_reward, args.overlap_guard, checkpoint)
+        env_test.configure_traffic(args.traffic_reward, args.overlap_guard)
+    elif args.traffic_reward is not None or args.overlap_guard is not None:
+        raise ValueError("Traffic options require AHEOMTraffic or AHEOMTrafficV2")
+    if args.rnn_chunk_carry is None:
+        args.rnn_chunk_carry = getattr(checkpoint, "rnn_chunk_carry", False)
     print(f"> Running train.py {args}")
 
     # create algorithm
@@ -126,6 +134,7 @@ def train(args):
         use_rnn=not args.no_rnn,
         use_lstm=args.use_lstm,
         rnn_step=args.rnn_step,
+        rnn_chunk_carry=args.rnn_chunk_carry,
         gamma=args.gamma,
         gae_lambda=args.gae_lambda,
         h_discount_target=args.h_discount_target,
@@ -229,6 +238,11 @@ def main():
 
     # required arguments
     parser.add_argument("--env", type=str, required=True)
+    parser.add_argument("--traffic-reward", choices=("original", "reward_v1"), default=None)
+    guard = parser.add_mutually_exclusive_group()
+    guard.add_argument("--overlap-guard", dest="overlap_guard", action="store_true")
+    guard.add_argument("--no-overlap-guard", dest="overlap_guard", action="store_false")
+    parser.set_defaults(overlap_guard=None)
     parser.add_argument("--corner-segments", type=int, choices=(1, 8),
                         help="AHEOM intersections only. Defaults to 8 for new runs or the checkpoint geometry.")
     parser.add_argument("--algo", type=str, required=True)
@@ -284,6 +298,8 @@ def main():
     parser.add_argument("--rnn-layers", type=int, default=1)
     parser.add_argument("--use-lstm", action="store_true", default=False)
     parser.add_argument("--rnn-step", type=int, default=16)
+    parser.add_argument("--rnn-chunk-carry", action="store_true", default=None,
+                        help="Initialize defmarl PPO chunks with rollout recurrent states.")
     parser.add_argument("--from-iter", type=int, default=0)
     parser.add_argument("--visible-devices", type=str, default=None)
     parser.add_argument("--use-proxy", action="store_true", default=False)

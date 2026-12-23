@@ -1,4 +1,6 @@
 """Run with python -m scripts.traffic_check. No checkpoints required."""
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -7,9 +9,27 @@ from defmarl.env import make_env, traffic_scenes as scenes
 from defmarl.utils.utils import tree_index
 
 
+def check_metrics(env):
+    from defmarl.trainer.trainer import format_elapsed
+    assert format_elapsed(93780) == "1d|02h|03m"
+    route = jnp.array([[0, 0], [1, 1], [2, 2], [0, 0]])
+    agent = jnp.zeros((4, 2, 1, 6))
+    # One left exit, one right exit, one east exit and one wrong exit.
+    xy = jnp.array([[1., 20.], [-1., -20.], [20., -2.], [20., -2.]])
+    def graph(a):
+        return SimpleNamespace(env_states=SimpleNamespace(agent=a, route=route))
+    data = SimpleNamespace(graph=graph(agent), next_graph=graph(agent.at[:, 1, 0, :2].set(xy)),
+                           actions=jnp.zeros((4, 2, 1, 2)),
+                           costs_real=jnp.zeros((4, 2, 1, 3)).at[0, 0, 0, 1].set(.2).at[1, 1, 0, 2].set(.1))
+    metrics = env.eval_metrics(data)
+    assert metrics["eval/pass_frac"] == .75 and metrics["eval/pass_real_safe_frac"] == .25
+
+
 def check():
     print("devices", jax.devices())
     env = make_env("AHEOMTraffic", 1, num_obs=8, comm_radius=60.)
+    v2 = make_env("AHEOMTrafficV2", 1, num_obs=8, comm_radius=60.)
+    check_metrics(v2)
     cfg = env.params
     assert cfg["corner_segments"] == 8 and cfg["v_min"] == 0.
     np.testing.assert_allclose(cfg["ego_bb_size"], [2.625, 1.647])
@@ -54,6 +74,30 @@ def check():
     assert not features[~valid].any()
     np.testing.assert_array_equal(features[valid], np.eye(4)[kinds])
     idle = tree_index(demos, 0)
+    # Compare the two arms at exactly the same separating contact.
+    st = idle.env_states
+    xy = st.agent[0, :2] + jnp.array([cfg["ego_lr"] - cfg["ego_bb_size"][0] + .01, 0.])
+    overlap = st._replace(valid=st.valid.at[0].set(True),
+                          obstacle=st.obstacle.at[0, :2].set(xy).at[0, 2].set(1.))
+    arms = [make_env("AHEOMTraffic", 1, num_obs=8, comm_radius=60.) for _ in range(2)]
+    legacy = SimpleNamespace(env="AHEOMTraffic", name="reward_v1")
+    assert arms[0].configure_traffic(checkpoint=legacy) == ("reward_v1", False)
+    assert arms[1].configure_traffic("reward_v1", True) == ("reward_v1", True)
+    assert env.configure_traffic() == ("original", False)
+    assert v2.configure_traffic() == ("reward_v1", True)
+    def compare(graph):
+        action = jnp.zeros((1, 2))
+        return tuple((arm.get_reward(graph, action), *arm.get_cost(graph, action)) for arm in arms)
+    paired = jax.jit(compare)
+    (ra, ca, actual), (rb, cb, real) = paired(env.get_graph(overlap))
+    np.testing.assert_array_equal(ra, rb)
+    np.testing.assert_array_equal(actual, real)
+    np.testing.assert_array_equal(ca[:, ::2], cb[:, ::2])
+    assert real[0, 1] > 0. and ca[0, 1] <= 0. and cb[0, 1] >= 1. + real[0, 1]
+    a, b = paired(idle)
+    for original, guarded in zip(a, b):
+        np.testing.assert_array_equal(original, guarded)
+    print("paired cost without / with guard", ca[0, 1], cb[0, 1])
     poison = idle.env_states._replace(
         obstacle=jnp.tile(idle.env_states.agent, (8, 1)),
         contact_cache=jnp.ones((1, 8, 3)), kind=jnp.full((8,), scenes.WALKER))

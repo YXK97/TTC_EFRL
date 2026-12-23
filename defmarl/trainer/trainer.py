@@ -19,6 +19,12 @@ from ..algo.base import Algorithm
 from ..utils.typing import Array, PRNGKey
 
 
+def format_elapsed(seconds):
+    days, rest = divmod(int(seconds) // 60, 24 * 60)
+    hours, minutes = divmod(rest, 60)
+    return f"{days}d|{hours:02d}h|{minutes:02d}m"
+
+
 class Trainer:
 
     def __init__(
@@ -225,15 +231,16 @@ class Trainer:
                         "eval/opt_z0": float(opt_z0[0]),
                     })
                     time_since_start = time() - start_time
-                    eval_verbose = (f'iter: {iter:3}, time: {time_since_start:5.0f}s, reward: {float(reward_mean[0]):9.4f}, '
+                    eval_verbose = (f'iter: {iter:3}, time: {format_elapsed(time_since_start)}, reward: {float(reward_mean[0]):9.4f}, '
                                     f'min/max reward: {float(reward_min[0]):7.2f}/{float(reward_max[0]):7.2f}, '
                                     f'cost_max: {float(cost_max[0]):8.4f}, unsafe_frac: {float(unsafe_frac[0]):6.2f}, '
                                     f'unsafe_frac_real: {float(unsafe_frac_real[0]):6.2f}')
 
-                    if "eval/stop_frac" in eval_info:
+                    if "eval/pass_frac" in eval_info:
                         eval_verbose += (f', stop: {eval_info["eval/stop_frac"]:.1%}, '
                                          f'distance: {eval_info["eval/travel_distance"]:.1f} m, '
-                                         f'steer_sat: {eval_info["eval/steer_saturation"]:.1%}')
+                                         f'pass: {eval_info["eval/pass_frac"]:.1%}, '
+                                         f'pass_real_safe: {eval_info["eval/pass_real_safe_frac"]:.1%}')
                     tqdm.write(eval_verbose)
 
                 # partial test with zmin and zmax

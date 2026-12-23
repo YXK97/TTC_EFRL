@@ -1,5 +1,7 @@
 # AHEOMTraffic　第三阶段
 
+本轮双卡实验见 [真实重叠保护对照和后续 V2 方案](traffic_v2.md)。本页以下参数对应原环境。
+
 新环境在 [aheom_traffic.py](../env/aheom_traffic.py)，场景和交通参与者运动在 [traffic_scenes.py](../env/traffic_scenes.py)。下方另有原环境 [AHEOMCross](#aheomcross) 的说明。
 
 每个环境一辆 ego，从西侧进入。东西方向每条车道宽 3.7 m，南北方向 3.3 m，均为双向两车道。四个角各用八段折线，路界按原多边形缩放系数评价。ego 保留 2.625 × 1.647 m 实车尺寸，最低速度为 0。停车后仍有速度跟踪误差，策略需要自己学习何时让行和起步。

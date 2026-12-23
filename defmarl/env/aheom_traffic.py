@@ -15,7 +15,7 @@ class AHEOMTraffic(AHEOMCross):
     """One west-entry ego. Other participants are observed at geometric centres."""
 
     PARAMS = dict(AHEOMCross.PARAMS, v_min=0., obst_lr=0., n_obsts=scenes.CAPACITY,
-                  aheom_yaw_length_ratio=.5)
+                  aheom_yaw_length_ratio=.5, traffic_reward="original", overlap_guard=False)
     demo_count = len(scenes.SCENES)
     kind_labels = scenes.KINDS
     walker_kind = scenes.WALKER
@@ -32,9 +32,26 @@ class AHEOMTraffic(AHEOMCross):
         self.routes = scenes.route_bank(self.num_goals, self.params["ego_L"])
 
     def configure_corners(self, segments=None, checkpoint=None):
-        if segments is None and checkpoint is not None and checkpoint.env == "AHEOMTraffic":
+        if segments is None and checkpoint is not None and checkpoint.env == type(self).__name__:
             segments = getattr(checkpoint, "corner_segments", 8)
         return super().configure_corners(segments)
+
+    def configure_traffic(self, reward=None, guard=None, checkpoint=None):
+        """Resolve the two independent switches before JIT, including legacy GPU1 runs."""
+        if checkpoint is not None and checkpoint.env == type(self).__name__:
+            if reward is None:
+                reward = getattr(checkpoint, "traffic_reward", None)
+                if reward is None and getattr(checkpoint, "name", None) == "reward_v1":
+                    reward = "reward_v1"
+            if guard is None:
+                guard = getattr(checkpoint, "overlap_guard", None)
+        if reward is not None:
+            if reward not in ("original", "reward_v1"):
+                raise ValueError("Unknown traffic reward")
+            self.params["traffic_reward"] = reward
+        if guard is not None:
+            self.params["overlap_guard"] = guard
+        return self.params["traffic_reward"], self.params["overlap_guard"]
 
     @property
     def node_dim(self):
@@ -62,7 +79,8 @@ class AHEOMTraffic(AHEOMCross):
         return state._replace(goal=goals), derivatives
 
     def _reset(self, key, index=None):
-        state = scenes.generate(key, self.routes, self.params["n_obsts"], self.params["ego_lr"], index)
+        state = scenes.generate(key, self.routes, self.params["n_obsts"], self.params["ego_lr"], index,
+                                turn_crossings=self.params.get("turn_crossings", False))
         state = state._replace(goal=state.goal.at[:, 4].set(state.agent[0, 4]))
         state, derivatives = self._targets(state)
         return self.get_graph(state), derivatives
@@ -78,6 +96,9 @@ class AHEOMTraffic(AHEOMCross):
         i = int(state.scene_id)
         flow = int(state.flow)
         name = scenes.SCENES[i]
+        if i == scenes.CROSSING:
+            location = "exit" if abs(float(state.obstacle[0, 1])) > scenes.TURN_HALF else "approach"
+            name = f"{self.kind_labels[int(state.kind[0])]} crossing / {location}"
         if flow == scenes.ENTRY:
             name = f"{self.kind_labels[int(state.kind[0])]} entry"
         elif flow >= 0:
@@ -145,23 +166,42 @@ class AHEOMTraffic(AHEOMCross):
         # WestEnter tracking weights, independent of any particular obstacle slot.
         state = graph.env_states
         error = state.agent[0] - state.goal[0]
+        if self.params["traffic_reward"] == "reward_v1":
+            # Phase-one GPU1 reward (0592817).
+            speed_error = jnp.abs(error[4])
+            tracking = jnp.sqrt(2e-5 * jnp.sum(error[:2]**2) + 2.5e-5 * speed_error**2)
+            excess = jnp.maximum(speed_error - 1., 0.)
+            return -(tracking + 2.5e-3 * excess**2)
         return -jnp.sqrt(2e-5*jnp.sum(error[:2]**2) + 1e-4*error[4]**2)
+
+    def _evaluate(self, graph, action):
+        cost, real, result = super()._evaluate(graph, action)
+        if self.params["overlap_guard"]:
+            # The derivative condition may clear while the bodies still overlap.
+            overlap = real[:, 1]
+            obstacle = jnp.where(overlap > 0., jnp.maximum(cost[:, 1], 1. + overlap), cost[:, 1])
+            cost = cost.at[:, 1].set(obstacle)
+        return cost, real, result
 
     @staticmethod
     def eval_metrics(rollouts):
-        """Batched deterministic evaluation. Reaching the approach is not crossing it."""
+        """Reach +20 m east, +20 m north or -20 m south on the assigned route."""
         ego = rollouts.graph.env_states.agent[:, :, 0]
         nxt = rollouts.next_graph.env_states.agent[:, :, 0]
         distances = jnp.linalg.norm(nxt[..., :2] - ego[..., :2], axis=-1)
-        saturated = jnp.abs(rollouts.actions[:, :, 0]) >= .999
+        route = rollouts.graph.env_states.route[:, 0, None]
+        progress = jnp.where(route == scenes.MANEUVER_STRAIGHT, nxt[..., 0],
+                             jnp.where(route == scenes.MANEUVER_LEFT, nxt[..., 1], -nxt[..., 1]))
+        passed = (progress >= scenes.TURN_HALF).any(axis=1)
         violations = (rollouts.costs_real[:, :, 0] >= 1e-6).any(axis=1)
         return {
             "eval/mean_speed": ego[..., 4].mean(),
             "eval/stop_frac": (ego[..., 4] < .05).mean(),
             "eval/travel_distance": distances.sum(axis=1).mean(),
             "eval/reach_x_minus10_frac": (nxt[..., 0] >= -10.).any(axis=1).mean(),
-            "eval/accel_saturation": saturated[..., 0].mean(),
-            "eval/steer_saturation": saturated[..., 1].mean(),
+            "eval/accel_saturation": (jnp.abs(rollouts.actions[:, :, 0, 0]) >= .999).mean(),
+            "eval/pass_frac": passed.mean(),
+            "eval/pass_real_safe_frac": (passed & ~violations.any(axis=1)).mean(),
             "eval/obstacle_collision_frac": violations[:, 1].mean(),
             "eval/road_violation_frac": violations[:, 2].mean(),
         }
@@ -177,3 +217,10 @@ class AHEOMTraffic(AHEOMCross):
         info = {"aheom": result} if get_eval_info else {}
         return (self.get_graph(nxt), derivatives, self.get_reward(graph, action),
                 cost, real, jnp.array(False), info)
+
+
+class AHEOMTrafficV2(AHEOMTraffic):
+    """Phase-two experiment. Preserve AHEOMTraffic for baseline checkpoints."""
+
+    PARAMS = dict(AHEOMTraffic.PARAMS, turn_crossings=True, traffic_reward="reward_v1", overlap_guard=True,
+                  aheom_horizon=1., aheom_lambda=2., aheom_epsilon=.01)

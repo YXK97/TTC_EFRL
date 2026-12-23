@@ -1,4 +1,5 @@
 """Randomized traffic regression with full-episode oriented-box checks."""
+import argparse
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -24,8 +25,8 @@ def separation(obs, valid, sizes):
     return jnp.min(jnp.where(pairs, jnp.maximum(g, g.T), jnp.inf))
 
 
-def check():
-    env = make_env("AHEOMTraffic", 1, num_obs=8, comm_radius=60.)
+def check(env_id="AHEOMTraffic"):
+    env = make_env(env_id, 1, num_obs=8, comm_radius=60.)
     cfg = env.params
     def run(key):
         graph, _ = env.reset(key)
@@ -58,13 +59,32 @@ def check():
         return (initial.scene_id, initial.bypass, initial.kind[1], rear, brake_margin,
                 log[:, 0].min(), log[:, 1].min(), log[:, 2].min(), (log[:, 3]==rules.WAIT).sum(),
                 final.bypass, final.obstacle[1, 1], log[:, 5].min(), log[:, 5].max(),
-                final.obstacle[1, 4], jnp.isfinite(log[:, 1:]).all(), log[:, 6].min(), log[:, 7].max())
+                final.obstacle[1, 4], jnp.isfinite(log[:, 1:]).all(), log[:, 6].min(), log[:, 7].max(),
+                initial.route, initial.kind[0], initial.obstacle[0, :4], final.obstacle[0, :2],
+                initial.valid.sum())
 
     fn = jax.jit(jax.vmap(run))
     keys = jax.random.split(jax.random.PRNGKey(312), 1024)
     results = [jax.device_get(fn(chunk)) for chunk in jnp.split(keys, 8)]
-    scene, phase, kind, rear, margin, gap, low, rear_gap, waits, last, y, neg, pos, v, ok, amin, amax = (
-        np.concatenate(col) for col in zip(*results))
+    (scene, phase, kind, rear, margin, gap, low, rear_gap, waits, last, y, neg, pos, v, ok, amin, amax,
+     route, primary, start, end, count) = (np.concatenate(col) for col in zip(*results))
+    cross = scene == sc.CROSSING
+    np.testing.assert_allclose(end[cross], start[cross, :2]+10*start[cross, 2:], atol=.01)
+    if env_id == "AHEOMTrafficV2":
+        exit_arm = np.abs(start[:, 1]) > sc.TURN_HALF
+        assert not np.any(cross & exit_arm & (route == sc.MANEUVER_STRAIGHT))
+        for turn, sign in ((sc.MANEUVER_LEFT, 1), (sc.MANEUVER_RIGHT, -1)):
+            assert np.any((scene == sc.NORMAL) & (route == turn) & (count == 0))
+            out = cross & exit_arm & (route == turn)
+            assert np.all(start[out, 1]*sign > sc.TURN_HALF)
+            assert np.all(start[out, 2] == -sign)
+        variant = np.where(route == sc.MANEUVER_STRAIGHT, 0, 1+route+2*exit_arm)
+        for who in (sc.WALKER, sc.CYCLE):
+            counts = np.bincount(variant[cross & (primary == who)], minlength=5)
+            print(sc.KINDS[who], 'straight / before L,R / after L,R', counts)
+            assert np.all(counts > 0)
+    else:
+        assert np.all(route[cross] == sc.MANEUVER_STRAIGHT)
     bypass = phase != rules.NONE
     bike = bypass & (kind == sc.CYCLE)
     wait = bypass & (waits > 0)
@@ -85,4 +105,6 @@ def check():
 
 
 if __name__ == '__main__':
-    check()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--env", choices=("AHEOMTraffic", "AHEOMTrafficV2"), default="AHEOMTraffic")
+    check(parser.parse_args().env)
