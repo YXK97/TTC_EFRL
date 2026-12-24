@@ -69,7 +69,9 @@ def test(args):
     if hasattr(env, "configure_traffic"):
         reward, guard = env.configure_traffic(checkpoint=config)
         print(f"> Traffic evaluation: reward={reward}, overlap_guard={guard}, "
-              f"aheom_horizon={env.params['aheom_horizon']} s")
+              f"aheom_horizon={env.params['aheom_horizon']} s, "
+              f"steer_limit={np.rad2deg(env.params['delta_abs_max']):g} deg, "
+              f"steer_step={np.rad2deg(env.params['max_delta']):g} deg/step")
     if hasattr(env, "configure_corners"):
         args.corner_segments = env.configure_corners(args.corner_segments, config)
         print(f"> {type(env).__name__} evaluation: {args.corner_segments} segments per corner")

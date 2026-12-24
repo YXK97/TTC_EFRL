@@ -156,6 +156,7 @@ class Trainer:
 
         # 用于训练的key
         all_iters_keys = jr.split(self.key, self.iters+1)
+        steering_stats = jax.jit(self.env.steering_metrics) if hasattr(self.env, "steering_metrics") else None
 
         @ft.partial(jax.pmap, in_axes=(None, 0), axis_name='n_gpu')
         def opt_rollout_and_eval(params: dict, eval_keys: PRNGKey):
@@ -278,6 +279,8 @@ class Trainer:
 
             # update the algorithm
             update_info = self.algo.update(rollouts, iter)
+            if steering_stats is not None and iter % self.full_eval_interval == 0:
+                update_info.update({"train/" + k: v for k, v in steering_stats(rollouts).items()})
             wandb.log(self._format_wandb_info(update_info), step=self.update_iters, commit=True)
             self.update_iters += 1
 

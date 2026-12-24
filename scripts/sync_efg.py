@@ -14,7 +14,8 @@ from pathlib import Path
 
 LOGS = Path(__file__).resolve().parents[1] / "logs"
 PARTS = ("actor.pkl", "critic.pkl", "Vh.pkl")
-HOST_GROUP = {"E": "EF", "F": "EF", "G": "G", "L": "EF", "M": "EF", "N": "G"}
+HOST_GROUP = {"E": "EF", "F": "EF", "G": "G", "L": "EF", "M": "EF", "N": "G",
+              "Q": "EF", "R": "EF"}
 
 
 def remote(arm, hosts):
@@ -97,15 +98,16 @@ def pull(source, target, login=False):
         return publish(cache, target)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arms", nargs="*", help="Use L M N for the new runs. Default: E F G")
+def main(defaults="EFG", allowed="EFGLMN", description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("arms", nargs="*",
+                        help=f"Remote arms: {' '.join(allowed)}. Default: {' '.join(defaults)}")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="Repeat after this delay")
     parser.add_argument("--login", action="store_true", help="Allow interactive SSH login and reuse connections")
     args = parser.parse_args()
-    arms = args.arms or list("EFG")
-    if any(a not in HOST_GROUP for a in arms) or (args.watch is not None and args.watch < 1):
-        parser.error("Expected letters from E F G L M N and a positive --watch interval")
+    arms = args.arms or list(defaults)
+    if not set(arms).issubset(allowed) or (args.watch is not None and args.watch < 1):
+        parser.error(f"Expected letters from {' '.join(allowed)} and a positive --watch interval")
     if not shutil.which("rsync") or not shutil.which("ssh"):
         parser.error("Install rsync and SSH first")
     try:

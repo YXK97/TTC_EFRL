@@ -38,9 +38,14 @@ class AHEOMTraffic(AHEOMCross):
             segments = getattr(checkpoint, "corner_segments", 8)
         return super().configure_corners(segments)
 
-    def configure_traffic(self, reward=None, guard=None, checkpoint=None, *, horizon=None):
+    def configure_traffic(self, reward=None, guard=None, checkpoint=None, *, horizon=None,
+                          steer_limit_deg=None, steer_step_deg=None):
         """Resolve traffic options before JIT, including legacy GPU1 runs."""
         if checkpoint is not None and checkpoint.env == type(self).__name__:
+            if steer_limit_deg is None:
+                steer_limit_deg = getattr(checkpoint, "steer_limit_deg", None)
+            if steer_step_deg is None:
+                steer_step_deg = getattr(checkpoint, "steer_step_deg", None)
             if horizon is None:
                 horizon = getattr(checkpoint, "aheom_horizon", None)
             if reward is None:
@@ -49,6 +54,16 @@ class AHEOMTraffic(AHEOMCross):
                     reward = "reward_v1"
             if guard is None:
                 guard = getattr(checkpoint, "overlap_guard", None)
+        if steer_step_deg is not None:
+            if not math.isfinite(steer_step_deg) or steer_step_deg <= 0:
+                raise ValueError("--steer-step-deg must be finite and positive (degrees per step)")
+            # _filter_delta is shared by the vehicle state update and the CBF.
+            self.params["max_delta"] = math.radians(steer_step_deg)
+        if steer_limit_deg is not None:
+            if not math.isfinite(steer_limit_deg) or not 0 < steer_limit_deg < 90:
+                raise ValueError("--steer-limit-deg must be between 0 and 90 degrees (exclusive)")
+            # Both action_lim and clip_internal_state read this instance parameter.
+            self.params["delta_abs_max"] = math.radians(steer_limit_deg)
         if horizon is not None:
             if not math.isfinite(horizon) or horizon <= 0:
                 raise ValueError("--aheom-horizon must be finite and positive (seconds)")
@@ -191,8 +206,24 @@ class AHEOMTraffic(AHEOMCross):
             cost = cost.at[:, 1].set(obstacle)
         return cost, real, result
 
-    @staticmethod
-    def eval_metrics(rollouts):
+    def steering_metrics(self, rollouts):
+        """Scalar diagnostics for either sampled or deterministic actions."""
+        q = rollouts.actions[..., 0, 1]
+        command = q * self.params["delta_abs_max"]
+        prev = rollouts.graph.env_states.agent[..., 0, 5]
+        actual = rollouts.next_graph.env_states.agent[..., 0, 5]
+        requested_change = (1. - self.params["delta_filter_alpha"]) * (command - prev)
+        return {
+            # Recover the pre-tanh magnitude approximately, bounding the inverse at saturation.
+            "steer_pre_tanh_abs_est": jnp.arctanh(jnp.minimum(jnp.abs(q), 1. - 1e-6)).mean(),
+            "steer_cmd_abs_deg": jnp.rad2deg(jnp.abs(command)).mean(),
+            "steer_actual_abs_deg": jnp.rad2deg(jnp.abs(actual)).mean(),
+            "steer_over_10_frac": (jnp.abs(actual) > math.radians(10.)).mean(),
+            "steer_near_limit_frac": (jnp.abs(actual) >= .95 * self.params["delta_abs_max"]).mean(),
+            "steer_rate_limited_frac": (jnp.abs(requested_change) > self.params["max_delta"]).mean(),
+        }
+
+    def eval_metrics(self, rollouts):
         """Reach +20 m east, +20 m north or -20 m south on the assigned route."""
         ego = rollouts.graph.env_states.agent[:, :, 0]
         nxt = rollouts.next_graph.env_states.agent[:, :, 0]
@@ -203,6 +234,8 @@ class AHEOMTraffic(AHEOMCross):
         passed = (progress >= scenes.TURN_HALF).any(axis=1)
         violations = (rollouts.costs_real[:, :, 0] >= 1e-6).any(axis=1)
         return {
+            **{"eval/" + k: v for k, v in self.steering_metrics(rollouts).items()},
+            "eval/late_stall_frac": (~passed & (ego[:, -100:, 4] < .5).all(axis=1)).mean(),
             "eval/mean_speed": ego[..., 4].mean(),
             "eval/stop_frac": (ego[..., 4] < .05).mean(),
             "eval/travel_distance": distances.sum(axis=1).mean(),

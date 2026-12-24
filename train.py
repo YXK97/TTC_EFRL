@@ -86,10 +86,17 @@ def train(args):
         raise ValueError("--corner-segments is only supported for AHEOM intersection environments")
     if hasattr(env, "configure_traffic"):
         args.traffic_reward, args.overlap_guard = env.configure_traffic(
-            args.traffic_reward, args.overlap_guard, checkpoint, horizon=args.aheom_horizon)
+            args.traffic_reward, args.overlap_guard, checkpoint, horizon=args.aheom_horizon,
+            steer_limit_deg=args.steer_limit_deg, steer_step_deg=args.steer_step_deg)
         args.aheom_horizon = env.params["aheom_horizon"]
-        env_test.configure_traffic(args.traffic_reward, args.overlap_guard, horizon=args.aheom_horizon)
-    elif any(x is not None for x in (args.traffic_reward, args.overlap_guard, args.aheom_horizon)):
+        if args.steer_limit_deg is None:
+            args.steer_limit_deg = float(np.rad2deg(env.params["delta_abs_max"]))
+        if args.steer_step_deg is None:
+            args.steer_step_deg = float(np.rad2deg(env.params["max_delta"]))
+        env_test.configure_traffic(args.traffic_reward, args.overlap_guard, horizon=args.aheom_horizon,
+                                   steer_limit_deg=args.steer_limit_deg, steer_step_deg=args.steer_step_deg)
+    elif any(x is not None for x in (args.traffic_reward, args.overlap_guard, args.aheom_horizon,
+                                    args.steer_limit_deg, args.steer_step_deg)):
         raise ValueError("Traffic options require AHEOMTraffic or AHEOMTrafficV2")
     if args.rnn_chunk_carry is None:
         args.rnn_chunk_carry = getattr(checkpoint, "rnn_chunk_carry", False)
@@ -243,6 +250,10 @@ def main():
     # required arguments
     parser.add_argument("--env", type=str, required=True)
     parser.add_argument("--traffic-reward", choices=("original", "reward_v1"), default=None)
+    parser.add_argument("--steer-limit-deg", type=float, default=None,
+                        help="Traffic front wheel limit in degrees. Defaults to checkpoint or environment.")
+    parser.add_argument("--steer-step-deg", type=float, default=None,
+                        help="Maximum front wheel change in degrees per simulation step, after filtering.")
     parser.add_argument("--aheom-horizon", type=float, default=None,
                         help="Traffic obstacle extension time in seconds. Defaults to checkpoint or environment.")
     guard = parser.add_mutually_exclusive_group()

@@ -23,10 +23,57 @@ def check_metrics(env):
                            costs_real=jnp.zeros((4, 2, 1, 3)).at[0, 0, 0, 1].set(.2).at[1, 1, 0, 2].set(.1))
     metrics = env.eval_metrics(data)
     assert metrics["eval/pass_frac"] == .75 and metrics["eval/pass_real_safe_frac"] == .25
+    assert metrics["eval/late_stall_frac"] == .25
+    assert metrics["eval/steer_over_10_frac"] == 0.
+
+
+def check_steering():
+    def make():
+        return make_env("AHEOMTraffic", 1, num_obs=8, comm_radius=60.)
+    old = make()
+    old.configure_traffic(checkpoint=SimpleNamespace(env="AHEOMTraffic"))
+    for limit, step in ((20., 1.), (40., 1.), (20., 2.), (40., 2.)):
+        env = make()
+        saved = SimpleNamespace(env="AHEOMTraffic", steer_limit_deg=limit, steer_step_deg=step)
+        env.configure_traffic(checkpoint=saved)
+        graph, _ = env.reset_deterministic(0)
+        @jax.jit
+        def advance(state, command):
+            vehicle = env.agent_step_euler(state.agent, command)
+            steering = env._obstacles(state, command)[2]
+            return vehicle[0, 5], steering[0]
+
+        for sign in (-1., 1.):
+            action = jnp.array([[0., sign]])
+            command = env.transform_action(action)
+            np.testing.assert_allclose(np.rad2deg(command[0, 1]), sign * limit, atol=1e-5)
+            agent = graph.env_states.agent.at[0, 5].set(sign)
+            np.testing.assert_allclose(np.rad2deg(env.clip_internal_state(agent)[0, 5]), sign * limit, atol=1e-5)
+            first = advance(graph.env_states, command)
+            np.testing.assert_allclose(np.rad2deg(first), sign * step, atol=1e-5)
+            prev = -command[:, 1]
+            for _ in range(100):
+                angle = env._filter_delta(prev, command[:, 1])
+                assert float(jnp.abs(angle - prev)[0]) <= np.deg2rad(step) + 1e-6
+                prev = angle
+            np.testing.assert_allclose(np.rad2deg(angle[0]), sign * limit, atol=.001)
+        np.testing.assert_allclose(np.rad2deg(env.params["max_delta"]), step)
+        assert env.params["delta_filter_alpha"] == .5
+        env.configure_traffic(checkpoint=saved, steer_step_deg=1.5)
+        np.testing.assert_allclose(np.rad2deg(env.params["max_delta"]), 1.5)
+    np.testing.assert_allclose(np.rad2deg(old.params["delta_abs_max"]), 10.)
+    np.testing.assert_allclose(np.rad2deg(old.params["max_delta"]), 1.)
+    for invalid in (0., -1., float("nan"), float("inf")):
+        with np.testing.assert_raises(ValueError):
+            old.configure_traffic(steer_step_deg=invalid)
+    for invalid in (0., -1., 90., float("nan"), float("inf")):
+        with np.testing.assert_raises(ValueError):
+            old.configure_traffic(steer_limit_deg=invalid)
 
 
 def check():
     print("devices", jax.devices())
+    check_steering()
     env = make_env("AHEOMTraffic", 1, num_obs=8, comm_radius=60.)
     v2 = make_env("AHEOMTrafficV2", 1, num_obs=8, comm_radius=60.)
     check_metrics(v2)
