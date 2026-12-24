@@ -85,6 +85,17 @@ def check():
     assert arms[1].configure_traffic("reward_v1", True) == ("reward_v1", True)
     assert env.configure_traffic() == ("original", False)
     assert v2.configure_traffic() == ("reward_v1", True)
+    assert arms[0].params["aheom_horizon"] == 1.5 and v2.params["aheom_horizon"] == 1.
+    probe = make_env("AHEOMTraffic", 1, num_obs=8, comm_radius=60.)
+    saved = SimpleNamespace(env="AHEOMTraffic", aheom_horizon=.75)
+    probe.configure_traffic(checkpoint=saved)
+    turning = st._replace(obstacle=st.obstacle.at[:, 5].set(.2))
+    np.testing.assert_allclose(probe.lateral_extension(turning), env.lateral_extension(turning) / 2)
+    probe.configure_traffic(checkpoint=saved, horizon=1.)
+    assert probe.params["aheom_horizon"] == 1. and env.params["aheom_horizon"] == 1.5
+    for invalid in (0., -1., float("nan"), float("inf")):
+        with np.testing.assert_raises(ValueError):
+            probe.configure_traffic(horizon=invalid)
     def compare(graph):
         action = jnp.zeros((1, 2))
         return tuple((arm.get_reward(graph, action), *arm.get_cost(graph, action)) for arm in arms)

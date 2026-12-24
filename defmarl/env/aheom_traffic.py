@@ -1,4 +1,6 @@
 """A single real-size ego interacting with a masked population at a two-way junction."""
+import math
+
 import jax
 import jax.numpy as jnp
 
@@ -36,15 +38,21 @@ class AHEOMTraffic(AHEOMCross):
             segments = getattr(checkpoint, "corner_segments", 8)
         return super().configure_corners(segments)
 
-    def configure_traffic(self, reward=None, guard=None, checkpoint=None):
-        """Resolve the two independent switches before JIT, including legacy GPU1 runs."""
+    def configure_traffic(self, reward=None, guard=None, checkpoint=None, *, horizon=None):
+        """Resolve traffic options before JIT, including legacy GPU1 runs."""
         if checkpoint is not None and checkpoint.env == type(self).__name__:
+            if horizon is None:
+                horizon = getattr(checkpoint, "aheom_horizon", None)
             if reward is None:
                 reward = getattr(checkpoint, "traffic_reward", None)
                 if reward is None and getattr(checkpoint, "name", None) == "reward_v1":
                     reward = "reward_v1"
             if guard is None:
                 guard = getattr(checkpoint, "overlap_guard", None)
+        if horizon is not None:
+            if not math.isfinite(horizon) or horizon <= 0:
+                raise ValueError("--aheom-horizon must be finite and positive (seconds)")
+            self.params["aheom_horizon"] = float(horizon)
         if reward is not None:
             if reward not in ("original", "reward_v1"):
                 raise ValueError("Unknown traffic reward")

@@ -7,6 +7,10 @@ import yaml
 
 
 def train(args):
+    if args.debug or args.disable_wandb:
+        os.environ["WANDB_MODE"] = "disabled"
+    else:
+        os.environ.setdefault("WANDB_MODE", "offline")
     if args.visible_devices is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.visible_devices
     if args.use_proxy:
@@ -27,9 +31,7 @@ def train(args):
 
     # set up environment variables and seed
     os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-    if args.debug or args.disable_wandb:
-        os.environ["WANDB_MODE"] = "disabled"
-    elif not is_connected():
+    if os.environ["WANDB_MODE"] == "online" and not is_connected():
         os.environ["WANDB_MODE"] = "offline"
     np.random.seed(args.seed)
 
@@ -84,9 +86,10 @@ def train(args):
         raise ValueError("--corner-segments is only supported for AHEOM intersection environments")
     if hasattr(env, "configure_traffic"):
         args.traffic_reward, args.overlap_guard = env.configure_traffic(
-            args.traffic_reward, args.overlap_guard, checkpoint)
-        env_test.configure_traffic(args.traffic_reward, args.overlap_guard)
-    elif args.traffic_reward is not None or args.overlap_guard is not None:
+            args.traffic_reward, args.overlap_guard, checkpoint, horizon=args.aheom_horizon)
+        args.aheom_horizon = env.params["aheom_horizon"]
+        env_test.configure_traffic(args.traffic_reward, args.overlap_guard, horizon=args.aheom_horizon)
+    elif any(x is not None for x in (args.traffic_reward, args.overlap_guard, args.aheom_horizon)):
         raise ValueError("Traffic options require AHEOMTraffic or AHEOMTrafficV2")
     if args.rnn_chunk_carry is None:
         args.rnn_chunk_carry = getattr(checkpoint, "rnn_chunk_carry", False)
@@ -179,7 +182,7 @@ def train(args):
         run_name = run_name + "_" + args.name
 
     # wandb init
-    if checkpoint is not None:
+    if checkpoint is not None and os.environ["WANDB_MODE"] == "online":
         run_id = checkpoint.wandb_run_id
         config = {**vars(checkpoint), **vars(args)}
         wandb.init(
@@ -232,6 +235,7 @@ def train(args):
             yaml.dump(algo.config, f)
             yaml.dump({"wandb_run_id": run_id}, f)
     trainer.train()
+    wandb.finish()
 
 def main():
     parser = argparse.ArgumentParser()
@@ -239,6 +243,8 @@ def main():
     # required arguments
     parser.add_argument("--env", type=str, required=True)
     parser.add_argument("--traffic-reward", choices=("original", "reward_v1"), default=None)
+    parser.add_argument("--aheom-horizon", type=float, default=None,
+                        help="Traffic obstacle extension time in seconds. Defaults to checkpoint or environment.")
     guard = parser.add_mutually_exclusive_group()
     guard.add_argument("--overlap-guard", dest="overlap_guard", action="store_true")
     guard.add_argument("--no-overlap-guard", dest="overlap_guard", action="store_false")

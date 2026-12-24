@@ -68,7 +68,8 @@ def test(args):
         env.params["scene_mode"] = args.scene_mode
     if hasattr(env, "configure_traffic"):
         reward, guard = env.configure_traffic(checkpoint=config)
-        print(f"> Traffic evaluation: reward={reward}, overlap_guard={guard}")
+        print(f"> Traffic evaluation: reward={reward}, overlap_guard={guard}, "
+              f"aheom_horizon={env.params['aheom_horizon']} s")
     if hasattr(env, "configure_corners"):
         args.corner_segments = env.configure_corners(args.corner_segments, config)
         print(f"> {type(env).__name__} evaluation: {args.corner_segments} segments per corner")

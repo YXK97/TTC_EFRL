@@ -212,6 +212,10 @@ class Trainer:
         for iter, iter_key in enumerate(all_iters_keys[self.start_iter:], start=self.start_iter):
             # 在eval/collect/update前断开参数追踪
             current_params = jax.lax.stop_gradient(self.algo.params)
+            # The index counts completed updates. Persist weights before evaluation/logging.
+            final = iter == self.iters
+            if self.save_log and (final or iter % self.save_interval == 0):
+                self.algo.save(self.model_dir, iter, params_to_save=current_params)
             # evaluate the algorithm
             if iter % self.eval_interval == 0:
                 # eval_params = jax.device_get(self.algo.params)
@@ -262,11 +266,10 @@ class Trainer:
                     "eval/unsafe_frac_zmin": float(unsafe_frac_zmin[0]),
                     "eval/unsafe_frac_zmin_real": float(unsafe_frac_zmin_real[0]),
                 })
-                wandb.log(self._format_wandb_info(eval_info), step=self.update_iters)
+                wandb.log(self._format_wandb_info(eval_info), step=self.update_iters, commit=final)
 
-            # save the model
-            if self.save_log and iter % self.save_interval == 0:
-                self.algo.save(os.path.join(self.model_dir), iter, params_to_save=current_params)
+            if final:
+                break
 
             # collect rollouts
             G_key_x0 = jax.random.split(iter_key, self.num_gpu * self.n_env_train_per_gpu).reshape(
@@ -275,7 +278,8 @@ class Trainer:
 
             # update the algorithm
             update_info = self.algo.update(rollouts, iter)
-            wandb.log(self._format_wandb_info(update_info), step=self.update_iters)
+            wandb.log(self._format_wandb_info(update_info), step=self.update_iters, commit=True)
             self.update_iters += 1
 
             pbar.update(1)
+        pbar.close()

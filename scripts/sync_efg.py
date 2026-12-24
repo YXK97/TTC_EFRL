@@ -1,4 +1,4 @@
-"""Pull E/F/G results on the main machine, once or periodically (Python 3.8+)."""
+"""Pull remote training results on the main machine, once or periodically (Python 3.8+)."""
 import argparse
 import datetime
 import fcntl
@@ -14,10 +14,11 @@ from pathlib import Path
 
 LOGS = Path(__file__).resolve().parents[1] / "logs"
 PARTS = ("actor.pkl", "critic.pkl", "Vh.pkl")
+HOST_GROUP = {"E": "EF", "F": "EF", "G": "G", "L": "EF", "M": "EF", "N": "G"}
 
 
 def remote(arm, hosts):
-    machine = hosts["G" if arm == "G" else "EF"]
+    machine = hosts[HOST_GROUP[arm]]
     host = machine["host"]
     root = machine["repo"].rstrip("/")
     # A relative rsync path starts at the SSH user's home, even with -s.
@@ -98,13 +99,13 @@ def pull(source, target, login=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arms", nargs="*", help="Default: E F G")
+    parser.add_argument("arms", nargs="*", help="Use L M N for the new runs. Default: E F G")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="Repeat after this delay")
     parser.add_argument("--login", action="store_true", help="Allow interactive SSH login and reuse connections")
     args = parser.parse_args()
     arms = args.arms or list("EFG")
-    if any(a not in ("E", "F", "G") for a in arms) or (args.watch is not None and args.watch < 1):
-        parser.error("Expected E F G and a positive --watch interval")
+    if any(a not in HOST_GROUP for a in arms) or (args.watch is not None and args.watch < 1):
+        parser.error("Expected letters from E F G L M N and a positive --watch interval")
     if not shutil.which("rsync") or not shutil.which("ssh"):
         parser.error("Install rsync and SSH first")
     try:
